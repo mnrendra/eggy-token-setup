@@ -1,0 +1,34 @@
+name: "GitHub OIDC Token Minter"
+description: "Mint a short-lived, single-repository Verified GitHub App token via OIDC Broker and automatically revoke it post-job."
+author: "Muhammad Nur Rendra"
+branding:
+  icon: "lock"
+  color: "green"
+
+inputs:
+  broker-url:
+    description: "Base URL of the OIDC Token Broker (without trailing slash)."
+    required: false
+    default: "https://eggy-token-broker.vercel.app"
+  revoke:
+    description: "Automatically revoke the installation token when the job completes."
+    required: false
+    default: "true"
+  timeout-ms:
+    description: "HTTP request timeout in milliseconds."
+    required: false
+    default: "15000"
+
+outputs:
+  token:
+    description: "Short-lived GitHub App installation access token."
+  expires-at:
+    description: "ISO 8601 expiration timestamp of the minted token."
+  repository:
+    description: "Repository (owner/repo) the token is scoped to."
+
+runs:
+  using: "node20"
+  main: "src/main.mjs"
+  post: "src/post.mjs"
+  post-if: "always()"
