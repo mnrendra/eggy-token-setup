@@ -1,108 +1,116 @@
-import { appendFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
-
-function fail(message) {
-  console.error(`::error::${message}`);
-  process.exit(1);
-}
-
-function setFileKeyValue(filePath, key, value) {
-  if (!filePath) return;
-  const str = String(value ?? "");
-  const delimiter = `ghadelim_${randomBytes(8).toString("hex")}`;
-  appendFileSync(filePath, `${key}<<${delimiter}\n${str}\n${delimiter}\n`, "utf8");
-}
-
-function getInput(name, fallback = "") {
-  const envKey = `INPUT_${name.replace(/ /g, "_").toUpperCase()}`;
-  const raw = process.env[envKey];
-  return raw && raw.trim() ? raw.trim() : fallback;
-}
+import {
+  ActionError,
+  DEFAULT_BROKER_URL,
+  USER_AGENT,
+  buildOidcRequestUrl,
+  getInput,
+  logError,
+  logWarning,
+  normalizeBrokerUrl,
+  parseBoolean,
+  parseTimeout,
+  readJson,
+  sanitizeMessage,
+  setFileKeyValue,
+  validateAudience,
+  validateBrokerResponse,
+} from "./lib.mjs";
 
 async function run() {
-  const rawBrokerUrl = getInput("broker-url", "https://eggy-token-broker.vercel.app");
-  const brokerUrl = rawBrokerUrl.replace(/\/+$/, "");
-  const shouldRevoke = getInput("revoke", "true").toLowerCase() !== "false";
-  const timeoutMs = Math.max(1000, Number(getInput("timeout-ms", "15000")) || 15000);
-
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(brokerUrl);
-  } catch {
-    fail(`Invalid broker-url: '${brokerUrl}'.`);
-  }
-  if (parsedUrl.protocol !== "https:" && parsedUrl.hostname !== "localhost") {
-    fail(`broker-url must use HTTPS (got '${brokerUrl}').`);
-  }
+  const brokerOrigin = normalizeBrokerUrl(getInput("broker-url", DEFAULT_BROKER_URL));
+  const audience = validateAudience(getInput("audience", brokerOrigin));
+  const shouldRevoke = parseBoolean("revoke", getInput("revoke", "true"));
+  const timeoutMs = parseTimeout(getInput("timeout-ms", "15000"));
 
   const requestUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
   const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
 
   if (!requestUrl || !requestToken) {
-    fail(
+    throw new ActionError(
       "Missing GitHub Actions OIDC environment. Ensure your workflow or job sets `permissions: id-token: write`."
     );
   }
 
-  // 1. Request OIDC JWT from GitHub Actions
-  const oidcEndpoint = `${requestUrl}&audience=${encodeURIComponent(brokerUrl)}`;
+  if (!process.env.GITHUB_OUTPUT) {
+    throw new ActionError("GITHUB_OUTPUT is not available; this action must run on a GitHub Actions runner.");
+  }
+
+  const expectedRepository = String(process.env.GITHUB_REPOSITORY ?? "").trim();
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(expectedRepository)) {
+    throw new ActionError("GITHUB_REPOSITORY is missing or invalid.");
+  }
+
+  // 1. Request an OIDC JWT from GitHub Actions, bound to the broker audience.
   let oidcRes;
   try {
-    oidcRes = await fetch(oidcEndpoint, {
-      headers: { Authorization: `bearer ${requestToken}` },
+    oidcRes = await fetch(buildOidcRequestUrl(requestUrl, audience), {
+      headers: { Authorization: `bearer ${requestToken}`, "User-Agent": USER_AGENT },
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    fail(`Failed to reach GitHub OIDC endpoint: ${err.message}`);
+    throw new ActionError(`Failed to reach GitHub OIDC endpoint: ${err?.message || err}`);
   }
 
   if (!oidcRes.ok) {
-    fail(`GitHub OIDC endpoint returned HTTP ${oidcRes.status}.`);
+    throw new ActionError(`GitHub OIDC endpoint returned HTTP ${oidcRes.status}.`);
   }
 
-  const oidcData = await oidcRes.json().catch(() => ({}));
-  const oidcJwt = oidcData.value;
-  if (!oidcJwt) {
-    fail("GitHub OIDC endpoint returned an empty JWT.");
+  const oidcData = await readJson(oidcRes);
+  const oidcJwt = typeof oidcData?.value === "string" ? oidcData.value : "";
+  if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(oidcJwt)) {
+    throw new ActionError("GitHub OIDC endpoint returned an empty or malformed JWT.");
   }
+  console.log(`::add-mask::${oidcJwt}`);
 
-  // 2. Exchange OIDC JWT for a single-repo GitHub App token at the Broker
+  // 2. Exchange the OIDC JWT for a single-repo GitHub App token at the broker.
   let brokerRes;
   try {
-    brokerRes = await fetch(`${brokerUrl}/api/token`, {
+    brokerRes = await fetch(new URL("/api/token", brokerOrigin), {
       method: "POST",
       headers: {
         Authorization: `Bearer ${oidcJwt}`,
         Accept: "application/json",
-        "User-Agent": "eggy-token-setup/1",
+        "User-Agent": USER_AGENT,
       },
+      // Never let a redirect carry the OIDC JWT to another location.
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    fail(`Failed to reach OIDC Token Broker (${brokerUrl}): ${err.message}`);
+    throw new ActionError(`Failed to reach OIDC Token Broker (${brokerOrigin}): ${err?.message || err}`);
   }
 
-  const data = await brokerRes.json().catch(() => ({}));
-  if (!brokerRes.ok || !data.token) {
-    fail(
-      `Broker rejected token request (HTTP ${brokerRes.status}): ${data.error || "Unknown error"}`
-    );
+  const data = await readJson(brokerRes);
+  if (!brokerRes.ok) {
+    const reason = typeof data?.error === "string" ? data.error : "Unknown error";
+    throw new ActionError(`Broker rejected token request (HTTP ${brokerRes.status}): ${reason}`);
   }
 
-  // 3. Mask token immediately and expose outputs + state for post.mjs
-  console.log(`::add-mask::${data.token}`);
-  setFileKeyValue(process.env.GITHUB_OUTPUT, "token", data.token);
-  setFileKeyValue(process.env.GITHUB_OUTPUT, "expires-at", data.expires_at || "");
-  setFileKeyValue(process.env.GITHUB_OUTPUT, "repository", data.repository || "");
+  const minted = validateBrokerResponse(data, expectedRepository);
+
+  // 3. Mask first, then persist state for post.mjs, then expose outputs.
+  console.log(`::add-mask::${minted.token}`);
 
   if (shouldRevoke) {
-    setFileKeyValue(process.env.GITHUB_STATE, "token", data.token);
-    setFileKeyValue(process.env.GITHUB_STATE, "timeout_ms", String(timeoutMs));
+    if (process.env.GITHUB_STATE) {
+      setFileKeyValue(process.env.GITHUB_STATE, "token", minted.token);
+      setFileKeyValue(process.env.GITHUB_STATE, "timeout_ms", String(timeoutMs));
+    } else {
+      logWarning("GITHUB_STATE is not available; the token will not be revoked automatically.");
+    }
   }
 
+  setFileKeyValue(process.env.GITHUB_OUTPUT, "token", minted.token);
+  setFileKeyValue(process.env.GITHUB_OUTPUT, "expires-at", minted.expiresAt);
+  setFileKeyValue(process.env.GITHUB_OUTPUT, "repository", minted.repository);
+
   console.log(
-    `Minted single-repo Verified token for ${data.repository} (expires ${data.expires_at || "in 1h"}).`
+    `Minted single-repo token for ${sanitizeMessage(minted.repository)} (expires ${sanitizeMessage(minted.expiresAt || "in 1h")}).`
   );
 }
 
-run().catch((err) => fail(err?.message || String(err)));
+run().catch((err) => {
+  logError(err instanceof ActionError ? err.message : `Unexpected error: ${err?.message || err}`);
+  process.exitCode = 1;
+});

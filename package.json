@@ -1,0 +1,29 @@
+{
+  "name": "@mnrendra/eggy-token-setup",
+  "version": "0.0.0-development",
+  "private": true,
+  "description": "Mint a short-lived, single-repository Verified GitHub App token via OIDC Broker and automatically revoke it post-job.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Muhammad Nur Rendra",
+    "url": "https://github.com/mnrendra"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mnrendra/eggy-token-setup.git"
+  },
+  "homepage": "https://github.com/mnrendra/eggy-token-setup#readme",
+  "bugs": {
+    "url": "https://github.com/mnrendra/eggy-token-setup/issues"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "check": "node --check src/lib.mjs && node --check src/main.mjs && node --check src/post.mjs && node --check test/lib.test.mjs && node --check test/main.test.mjs",
+    "test": "node --test test/",
+    "test:watch": "node --test --watch test/",
+    "verify": "npm run check && npm test"
+  }
+}
